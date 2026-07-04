@@ -1,0 +1,18 @@
+node_modules/
+dist/
+*.log
+
+# scratch database files created by demos / tests
+data/
+*.tbl
+*.idx
+*.db
+wal.log
+
+# interview prep + planning notes, never pushed
+prep/
+project.md
+
+# ai assistant config, not part of the project
+.claude/
+CLAUDE.md

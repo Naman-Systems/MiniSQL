@@ -1,0 +1,24 @@
+{
+  "name": "minisql",
+  "version": "0.1.0",
+  "description": "A toy relational database engine: B-tree storage, WAL-backed transactions, and master-replica replication.",
+  "type": "module",
+  "bin": {
+    "minisql": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "cli": "tsx src/cli.ts",
+    "master": "tsx src/replication/masterServer.ts",
+    "replica": "tsx src/replication/replicaServer.ts",
+    "failover": "tsx src/replication/failover.ts",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.8"
+  }
+}
