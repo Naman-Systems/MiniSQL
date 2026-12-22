@@ -1,42 +1,29 @@
 # MiniSQL
 
-A small relational database engine written from scratch in TypeScript — no
-embedded database, no ORM, no SQL parser library. It stores tables as B-tree
-pages on disk, runs real ACID transactions backed by a write-ahead log, and
-(optionally) streams changes to a read-only replica with a scripted failover
-demo.
+**A small relational database engine written from scratch in TypeScript.**
+B-tree storage, write-ahead logging, ACID transactions and streaming replication, with no embedded database, ORM or SQL parser library.
 
-It's a learning/portfolio project. The point isn't to compete with SQLite — it's
-to build the interesting parts of a database honestly and be able to explain
-every layer.
+This is a learning and portfolio project. It isn't trying to compete with SQLite. The goal is to build the interesting parts of a database honestly and be able to explain every layer.
 
-```
-        SQL text
-           │
-     ┌─────▼──────┐   lexer → parser → AST
-     │   parser   │
-     └─────┬──────┘
-           │
-     ┌─────▼──────┐   locks · WAL · commit/rollback · PK checks
-     │   engine   │
-     └─────┬──────┘
-           │
-     ┌─────▼──────┐   B-tree over fixed-size pages
-     │  storage   │
-     └─────┬──────┘
-           │
-        one file per table on disk
-```
+## Highlights
+
+- **Paged storage:** each table is a file of 4 KB pages organised as a B-tree
+- **Hand-written SQL front end:** lexer → parser → AST
+- **Transactions:** write-ahead log, strict two-phase row locking, crash recovery
+- **Secondary indexes** built on the same B-tree code
+- **Replication (optional):** a read-only replica over TCP, with a scripted failover that shows exactly what was lost
+
+## Contents
+
+[Quick start](#quick-start) · [SQL support](#sql-support) · [Architecture](#architecture) · [Storage](#storage) · [Transactions](#transactions-and-recovery) · [Replication](#replication-and-failover) · [Testing](#testing) · [Limitations](#deliberate-limitations)
 
 ## Quick start
 
 ```bash
 npm install
-npm test          # 19 tests: B-tree, SQL, transactions, durability, replication
-npm run cli -- ./data
+npm test                # 19 tests
+npm run cli -- ./data   # start the SQL prompt
 ```
-
-Then type SQL at the prompt:
 
 ```sql
 CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
@@ -47,108 +34,88 @@ SELECT name FROM users WHERE id = 2;
 .exit
 ```
 
-Kill it, restart `npm run cli -- ./data`, and your rows are still there — that's
-the WAL doing its job.
+Restart `npm run cli -- ./data` and your rows are still there.
 
-## SQL subset
+## SQL support
 
-Intentionally tiny. Types are `INTEGER` and `TEXT` only. No joins, no
-subqueries, no query optimizer.
+The subset is intentionally tiny. The only types are `INTEGER` and `TEXT`.
 
-```sql
-CREATE TABLE name (col TYPE [PRIMARY KEY], ...)
-INSERT INTO name VALUES (...)
-SELECT [cols | *] FROM name [WHERE col = value]
-UPDATE name SET col = value WHERE col = value
-DELETE FROM name WHERE col = value
-CREATE INDEX idx_name ON table(col)
-BEGIN / COMMIT / ROLLBACK
+| Statement | Syntax |
+|---|---|
+| Create table | `CREATE TABLE name (col TYPE [PRIMARY KEY], ...)` |
+| Create index | `CREATE INDEX idx_name ON table(col)` |
+| Insert | `INSERT INTO name VALUES (...)` |
+| Select | `SELECT [cols \| *] FROM name [WHERE col = value]` |
+| Update | `UPDATE name SET col = value WHERE col = value` |
+| Delete | `DELETE FROM name WHERE col = value` |
+| Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` |
+
+Tables without a `PRIMARY KEY` get a hidden auto-incrementing rowid.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[SQL text] --> B["Parser<br/>lexer → parser → AST"]
+    B --> C["Engine<br/>locks · WAL · commit/rollback · PK checks"]
+    C --> D["Storage<br/>B-tree over fixed-size pages"]
+    D --> E[("One file per table")]
 ```
 
-If a table has no `PRIMARY KEY`, rows get a hidden auto-incrementing rowid.
+## Storage
 
-## How it works
+Page 0 of each table file holds metadata (root location and next free page ID). Every other page holds one B-tree node, encoded as JSON.
 
-### Storage: B-tree over fixed-size pages
-
-Every table is one file made of fixed 4 KB pages. Page 0 is a meta record
-(where the root lives, the next free page id); every other page holds one
-B-tree node encoded as JSON. A node splits when its encoded form no longer fits
-in a page — the real storage limit drives the split, not a made-up fan-out
-number.
+A node splits when its encoded form no longer fits in a page, so the real storage limit drives fan-out rather than an arbitrary number.
 
 ```
-insert keeps overflowing a leaf until it can't fit in one page:
-
-   [ 10 20 30 40 50 ... ]   ← too big for a 4 KB page
+   [ 10 20 30 40 50 ... ]        too big for one 4 KB page
                 │  split at the middle
                 ▼
-        ┌──── [ 30 ] ────┐        separator key 30 is copied up
+        ┌──── [ 30 ] ────┐       separator key 30 is copied up
         │                │
-   [ 10 20 ]        [ 30 40 50 ]   two half-full leaves
+   [ 10 20 ]        [ 30 40 50 ]
 ```
 
-Splits propagate: if the parent then overflows it splits too, and if the root
-splits the tree grows one level taller. Reads and range scans walk the tree
-in-order, so results always come back sorted by key. The same B-tree code backs
-both table rows (keyed by primary key) and secondary indexes (keyed by the
-indexed column, value = list of primary keys).
+Splits propagate upward, and a root split makes the tree one level taller. In-order traversal means reads and range scans return results sorted by key.
 
-### Transactions: WAL, locks, ACID
+The same code backs table rows (keyed by primary key) and secondary indexes (indexed value → list of primary keys).
 
-Writes inside a transaction are buffered in memory and only touch the tables at
-commit. That makes the four ACID properties fall out cleanly:
+## Transactions and recovery
 
-- **Durability** — a write-ahead log. On `COMMIT` we append the transaction's
-  records plus a commit marker and `fsync` the log *before* touching any page.
-  If the process dies right after, recovery replays committed transactions from
-  the log.
-- **Atomicity** — `ROLLBACK` just throws the in-memory buffer away. Uncommitted
-  work never reached disk, so there's nothing to undo.
-- **Isolation** — row-level shared/exclusive locks held until the transaction
-  ends (strict two-phase locking). Conflicts are resolved by a timeout, not full
-  deadlock detection: the loser fails with a clear error instead of silently
-  losing an update.
-- **Consistency** — `PRIMARY KEY` uniqueness is checked before commit; a
-  violation rolls the whole transaction back with no partial write.
+Writes are buffered in memory and reach the tables only at commit.
+
+| Property | How it's provided |
+|---|---|
+| **Atomicity** | `ROLLBACK` discards the buffer. Uncommitted work never reaches disk. |
+| **Consistency** | `PRIMARY KEY` uniqueness is checked before commit. A violation rolls back the whole transaction. |
+| **Isolation** | Row-level shared/exclusive locks held until the transaction ends (strict 2PL). A lock wait that times out fails with an error. |
+| **Durability** | Records and a commit marker are appended to the WAL and `fsync`ed before any page is touched. |
 
 ```
-COMMIT flow — the log is always written before the pages:
+COMMIT
 
   append records + commit marker ──► WAL file
                                       │  fsync   ◄── durability point
                                       ▼
   apply buffered changes  ──────────► table pages
                                       │
-  release locks, notify replicas ────┘
-
-crash before the fsync?  the transaction simply never happened.
-crash after  the fsync?  recovery replays it from the WAL on next open.
+  release locks, notify replicas ◄────┘
 ```
 
-### Recovery
+On open, the engine reads the WAL and replays, in order, only the transactions that reached a commit marker. A crash before the `fsync` means the transaction may be treated as never having happened; a crash after it means the transaction is replayed.
 
-On open, the engine reads the WAL, keeps only records belonging to transactions
-that reached a commit marker, and replays them in order. Half-finished
-transactions from a crash are skipped — that's atomicity across restarts, for
-free.
+## Replication and failover
 
-## Replication + failover (phase 2)
+An optional, one-way, **asynchronous** replica. The master sends its catalog and a backlog of committed records to each replica that connects over TCP, then streams new commits live. The replica applies records in log-sequence order, rejects client writes, and can be promoted during failover.
 
-An optional, one-way streaming replica. The master sends its catalog and a
-backlog of committed records to any replica that connects over TCP, then streams
-each new commit live. The replica applies records in log-sequence order, is
-read-only (client writes are rejected), and can be promoted during failover.
-
-Run the scripted demo:
+### Scripted demo
 
 ```bash
 npm run failover
 ```
 
-It converges a replica, drops the link, lets the master take a few more writes,
-then "kills" the master and promotes the replica — printing exactly what
-survived and what was lost:
+It syncs a replica, drops the link, takes more writes on the master, then "kills" the master and promotes the replica:
 
 ```
 --- failover ---
@@ -164,49 +131,48 @@ LOST (committed on master, never replicated) — 2 record(s):
   lsn 10 accounts  {"id":1,"owner":"ada","balance":150}
 ```
 
-That data loss is the point, not a bug: asynchronous replication trades a
-durability window for not blocking every commit on the replica. The demo makes
-the trade-off visible instead of hiding it.
+The data loss is expected. Asynchronous replication accepts a loss window so commits don't block on the replica, and the demo makes that trade-off visible.
 
-You can also run the two nodes live in separate terminals:
+### Run it live
+
+Use a separate terminal for each:
 
 ```bash
 npm run master  -- ./data/master 6000
 npm run replica -- ./data/replica 127.0.0.1 6000
-npm run cli     -- ./data/master        # write here, watch the replica follow
+npm run cli     -- ./data/master   # write here, watch the replica follow
 ```
 
 ## Project layout
 
 ```
 src/
-├── storage/    page.ts · pager.ts · btree.ts · table.ts   fixed-size pages, B-tree
-├── sql/        lexer.ts · parser.ts · ast.ts              SQL text → AST
-├── txn/        wal.ts · lockManager.ts · transactionManager.ts
-├── replication/ masterStream.ts · replicaApply.ts · failover.ts (phase 2)
-├── engine.ts   ties it together: SQL in, results out
-└── cli.ts      REPL
-tests/          B-tree, engine, transactions, durability, replication
+├── storage/       page.ts · pager.ts · btree.ts · table.ts
+├── sql/           lexer.ts · parser.ts · ast.ts
+├── txn/           wal.ts · lockManager.ts · transactionManager.ts
+├── replication/   masterStream.ts · replicaApply.ts · failover.ts
+├── engine.ts      ties it together: SQL in, results out
+└── cli.ts         REPL
+tests/             B-tree, engine, transactions, durability, replication
 ```
 
 ## Testing
 
 ```bash
-npm test            # run once
-npm run test:watch  # watch mode
+npm test             # run once
+npm run test:watch   # watch mode
 ```
 
-The suite covers the things that are easy to get subtly wrong: B-tree ordering
-after many splits, reopening a tree from disk, read-your-own-writes,
-rollback, a conflicting-writers timeout, crash-and-restart durability, and
-replica convergence + the failover report.
+The suite targets what is easy to get subtly wrong:
+
+- B-tree ordering after many splits, and reopening a tree from disk
+- Read-your-own-writes, rollback and conflicting-writer timeouts
+- Durability across crash and restart
+- Replica convergence and the failover report
 
 ## Deliberate limitations
 
-Kept out on purpose to stay small and honest:
-
-- No query optimizer or joins; `WHERE` is a single `col = value`.
-- Deletes don't rebalance the B-tree (an occasionally under-full node is fine
-  for a toy; scans stay correct).
-- The WAL isn't checkpointed/truncated, so it grows over a database's lifetime.
-- Isolation is lock-based with a timeout — no MVCC, no deadlock detection.
+- No joins, subqueries or query optimizer. `WHERE` is a single `col = value`.
+- Deletes don't rebalance the B-tree. Under-full nodes are tolerated and scans stay correct.
+- The WAL is never checkpointed or truncated, so it grows for the life of the database.
+- Isolation is lock-based with timeouts: no MVCC and no deadlock detection.
